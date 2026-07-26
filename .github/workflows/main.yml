@@ -1,0 +1,85 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password"
+
+      - name: Install Tailscale via Chocolatey
+        run: |
+          choco install tailscale -y --no-progress
+          Import-Module $env:ChocolateyInstall\helpers\chocolateyProfile.psm1
+          Update-SessionEnvironment
+
+      - name: Establish Tailscale Connection
+        run: |
+          $tsExe = "$env:SystemDrive\Program Files\Tailscale\tailscale.exe"
+          & $tsExe up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-${{ github.run_id }}" --accept-routes
+          
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              Start-Sleep -Seconds 5
+              # Safe execution check to prevent null-expression crashes
+              $rawIP = & $tsExe ip -4
+              if ($rawIP) {
+                  $tsIP = $rawIP.Trim()
+              }
+              $retries++
+          }
+          if (-not $tsIP) { 
+              Write-Error "Tailscale IP assignment timed out. Verify your TAILSCALE_AUTH_KEY secret is valid and set to Reusable."
+              exit 1 
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$tsIP"
+
+      - name: 🟢 SHOW LOGIN CREDENTIALS
+        run: |
+          Write-Host "`n==============================================="
+          Write-Host "   IP ADDRESS : $env:TAILSCALE_IP"
+          Write-Host "   USERNAME   : RDP"
+          Write-Host "   PASSWORD   : $env:RDP_PASS"
+          Write-Host "===============================================`n"
+          Write-Host "Save these details now! The next step will run forever."
+
+      - name: 🔄 Maintain Connection (Ignore Loading)
+        run: |
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Session Active..."
+              Start-Sleep -Seconds 180
+          }
